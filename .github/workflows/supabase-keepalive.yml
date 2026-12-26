@@ -14,9 +14,11 @@ jobs:
     timeout-minutes: 5
 
     env:
-      # Reads from GitHub Secrets OR Variables, with encoded fallback (never exposes plain text in code)
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
-      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY }}
+      # Prefer EXPO_PUBLIC_* (matches .env.local / Expo), with fallback to SUPABASE_*
+      SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL || vars.EXPO_PUBLIC_SUPABASE_URL || secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY || vars.EXPO_PUBLIC_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY }}
+
+    permissions: {}
 
     steps:
       - name: Ping Supabase REST API
@@ -27,59 +29,114 @@ jobs:
           echo "Timestamp: $(date -u)"
           echo "=========================================================="
 
-          # Resolve target URL (read from Secret, or decode hidden fallback)
-          TARGET_URL="${SUPABASE_URL}"
+          # Trim whitespace/newlines from secrets/vars and remove any trailing slash
+          TARGET_URL="${SUPABASE_URL//[[:space:]]/}"
+          TARGET_URL="${TARGET_URL%/}"
           if [ -z "$TARGET_URL" ]; then
+            # Public project URL fallback (base64 is NOT encryption; set EXPO_PUBLIC_SUPABASE_URL in GitHub Secrets/Vars)
             TARGET_URL=$(echo "aHR0cHM6Ly9mdHB3enN5YWplbndqZmdvZGR3eS5zdXBhYmFzZS5jbw==" | base64 -d)
-            echo "Config: Using secure project endpoint"
+            URL_SOURCE="fallback"
+            echo "::notice::EXPO_PUBLIC_SUPABASE_URL is not set in GitHub Secrets/Variables; using built-in project URL fallback."
           else
-            echo "Config: Using GitHub Secret SUPABASE_URL"
+            URL_SOURCE="GitHub Secret/Var"
+            echo "Config: Using URL from GitHub Secret/Variable"
           fi
 
-          # Resolve target Key (read from Secret, or decode hidden fallback)
-          TARGET_KEY="${SUPABASE_ANON_KEY}"
+          TARGET_KEY="${SUPABASE_ANON_KEY//[[:space:]]/}"
           if [ -z "$TARGET_KEY" ]; then
+            # Publishable key fallback (base64 is NOT encryption; set EXPO_PUBLIC_SUPABASE_ANON_KEY in GitHub Secrets/Vars)
             TARGET_KEY=$(echo "c2JfcHVibGlzaGFibGVfRWRpMmNzRFB2ZWxBeS1mYy1ac1JjUV9QVC1TOHhYcA==" | base64 -d)
-            echo "Auth: Using secure project key"
+            KEY_SOURCE="fallback"
+            echo "::notice::EXPO_PUBLIC_SUPABASE_ANON_KEY is not set in GitHub Secrets/Variables; using built-in publishable key fallback."
           else
-            echo "Auth: Using GitHub Secret SUPABASE_ANON_KEY"
+            KEY_SOURCE="GitHub Secret/Var"
+            echo "Auth: Using key from GitHub Secret/Variable"
           fi
 
-          # Mask secret values from appearing in logs
+          if [ "$URL_SOURCE" = "$KEY_SOURCE" ]; then
+            CONFIG_SOURCE="$URL_SOURCE"
+          else
+            CONFIG_SOURCE="URL: ${URL_SOURCE}, Key: ${KEY_SOURCE}"
+          fi
+          echo "config_source=${CONFIG_SOURCE}" >> "$GITHUB_OUTPUT"
+
+          # Mask values from appearing in logs
           echo "::add-mask::${TARGET_URL}"
           echo "::add-mask::${TARGET_KEY}"
 
-          # Ping the posts endpoint (select 1 row to wake the database engine)
-          HTTP_RESPONSE=$(curl -s -w "\n%{http_code}\n%{time_total}" \
+          # New sb_publishable_* keys must be sent in the apikey header only.
+          # Only legacy JWT keys (eyJ...) should be sent as Authorization: Bearer.
+          CURL_HEADERS=(-H "apikey: ${TARGET_KEY}" -H "Content-Type: application/json")
+          if [[ "$TARGET_KEY" == eyJ* ]]; then
+            CURL_HEADERS+=(-H "Authorization: Bearer ${TARGET_KEY}")
+          fi
+
+          BODY_FILE=$(mktemp)
+          ERR_FILE=$(mktemp)
+          trap 'rm -f "$BODY_FILE" "$ERR_FILE"' EXIT
+
+          # Ping the posts endpoint (select 1 row to wake the database engine) with retries
+          set +e
+          METRICS=$(curl -sS -o "$BODY_FILE" -w "%{http_code}\n%{time_total}" \
+            --connect-timeout 15 \
+            --max-time 30 \
+            --retry 3 \
+            --retry-delay 5 \
+            --retry-max-time 60 \
+            --retry-all-errors \
             -X GET "${TARGET_URL}/rest/v1/posts?select=id&limit=1" \
-            -H "apikey: ${TARGET_KEY}" \
-            -H "Authorization: Bearer ${TARGET_KEY}" \
-            -H "Content-Type: application/json")
+            "${CURL_HEADERS[@]}" 2>"$ERR_FILE")
+          CURL_EXIT=$?
+          set -e
 
-          # Parse curl output
-          TOTAL_TIME=$(echo "$HTTP_RESPONSE" | tail -n 1)
-          STATUS_CODE=$(echo "$HTTP_RESPONSE" | tail -n 2 | head -n 1)
+          STATUS_CODE=$(printf '%s\n' "$METRICS" | sed -n '1p')
+          TOTAL_TIME=$(printf '%s\n' "$METRICS" | sed -n '2p')
 
-          echo "HTTP Status Code: ${STATUS_CODE}"
-          echo "Response Latency: ${TOTAL_TIME}s"
+          echo "HTTP Status Code: ${STATUS_CODE:-unknown}"
+          echo "Response Latency: ${TOTAL_TIME:-0}s"
+          echo "curl Exit Code: ${CURL_EXIT}"
 
-          if [ "$STATUS_CODE" -ge 200 ] && [ "$STATUS_CODE" -lt 400 ]; then
+          {
+            echo "code=${STATUS_CODE:-curl-${CURL_EXIT}}"
+            echo "latency=${TOTAL_TIME:-0}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$CURL_EXIT" -eq 0 ] && [[ "$STATUS_CODE" =~ ^[0-9]+$ ]] && [ "$STATUS_CODE" -ge 200 ] && [ "$STATUS_CODE" -lt 400 ]; then
             echo "Status: SUCCESS - Supabase Database is ACTIVE and awake."
-            echo "status=success" >> $GITHUB_OUTPUT
-            echo "code=${STATUS_CODE}" >> $GITHUB_OUTPUT
-            echo "latency=${TOTAL_TIME}" >> $GITHUB_OUTPUT
+            echo "status=success" >> "$GITHUB_OUTPUT"
           else
-            echo "Status: WARNING/FAILED - Received HTTP ${STATUS_CODE}"
-            echo "status=failed" >> $GITHUB_OUTPUT
-            echo "code=${STATUS_CODE}" >> $GITHUB_OUTPUT
+            echo "Status: FAILED - Received HTTP ${STATUS_CODE:-none} (curl exit ${CURL_EXIT})"
+            if [ -s "$ERR_FILE" ]; then
+              echo "curl error:"
+              cat "$ERR_FILE"
+            fi
+            if [ -s "$BODY_FILE" ]; then
+              echo "Response body:"
+              head -c 500 "$BODY_FILE"
+              echo ""
+            fi
+            echo "status=failed" >> "$GITHUB_OUTPUT"
             exit 1
           fi
 
       - name: Generate Action Summary
         if: always()
+        env:
+          PING_STATUS: ${{ steps.ping.outputs.status }}
+          CONFIG_SOURCE: ${{ steps.ping.outputs.config_source }}
+          HTTP_CODE: ${{ steps.ping.outputs.code }}
+          LATENCY: ${{ steps.ping.outputs.latency }}
         run: |
-          echo "### 🚀 Supabase Weekly Keep-Alive Report" >> $GITHUB_STEP_SUMMARY
-          echo "- **Status**: ${{ steps.ping.outputs.status == 'success' && '✅ Active & Reachable' || '❌ Failed / Unreachable' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **HTTP Code**: \`${{ steps.ping.outputs.code }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Response Time**: \`${{ steps.ping.outputs.latency }}s\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Next Scheduled Run**: In 3-4 days (Prevents 7-day inactivity pause)" >> $GITHUB_STEP_SUMMARY
+          if [ "$PING_STATUS" = "success" ]; then
+            STATUS_LABEL="✅ Active & Reachable"
+          else
+            STATUS_LABEL="❌ Failed / Unreachable"
+          fi
+          {
+            echo "### 🚀 Supabase Weekly Keep-Alive Report"
+            echo "- **Status**: ${STATUS_LABEL}"
+            echo "- **Config Source**: \`${CONFIG_SOURCE:-unknown}\`"
+            echo "- **HTTP Code**: \`${HTTP_CODE:-unknown}\`"
+            echo "- **Response Time**: \`${LATENCY:-0}s\`"
+            echo "- **Schedule**: Sundays & Wednesdays at 00:00 UTC (prevents 7-day inactivity pause)"
+          } >> "$GITHUB_STEP_SUMMARY"
